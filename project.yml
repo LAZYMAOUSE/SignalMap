@@ -10,6 +10,11 @@ targets:
     platform: iOS
     sources: [SignalMap]
     scheme: {}   # 產生共用 scheme，讓 GitHub Actions 的 xcodebuild 用得到
+    info:        # 字典型的設定寫在這裡，其餘由 Xcode 自動產生後合併
+      path: SignalMap/Info.plist
+      properties:
+        NSLocationTemporaryUsageDescriptionDictionary:
+          CountdownNearby: "要用精確位置，才能判斷你正在接近哪個路口並顯示倒數；概略位置誤差有好幾公里。"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.signalmap

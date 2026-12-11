@@ -126,6 +126,7 @@ textarea { min-height: 110px; font-size: 13px; font-family: ui-monospace, Menlo,
 .mk.active { width: 48px; height: 48px; margin: -4px; font-size: 24px; border-color: #151a21; }
 .pinmk { width: 26px; height: 26px; border-radius: 50% 50% 50% 0; transform: rotate(-45deg); background: #1c4fd6; border: 3px solid #fff; box-shadow: 0 1px 6px rgba(0,0,0,.45); }
 .leaflet-container { font-family: var(--font-body); }
+.cloud { display: grid; gap: 8px; margin-bottom: 14px; }
 </style>
 </head>
 <body>
@@ -137,6 +138,19 @@ textarea { min-height: 110px; font-size: 13px; font-family: ui-monospace, Menlo,
 <section id="sheet" aria-live="off"></section>
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+// Firebase 網頁應用程式設定（Firebase 主控台 > 專案設定 > 一般 > 你的應用程式 > SDK 設定）。
+// 這些值不是密碼，資料安全靠 Firestore 規則：只有登入的本人能讀寫自己的路口。
+// 留 null 時不啟用雲端同步，記錄只存在這台裝置。
+window.SIGNAL_FIREBASE_CONFIG = {
+  apiKey: "AIzaSyAc0hukL3FBXnPXWGCC2Tf9uZD01qzemzw",
+  authDomain: "signalmap-feda2.firebaseapp.com",
+  projectId: "signalmap-feda2",
+  storageBucket: "signalmap-feda2.firebasestorage.app",
+  messagingSenderId: "275940229719",
+  appId: "1:275940229719:web:d8d8b592e4ae337e4d9912"
+};
+</script>
 <script>
 (function () {
   "use strict";
@@ -199,14 +213,21 @@ textarea { min-height: 110px; font-size: 13px; font-family: ui-monospace, Menlo,
   var backupMsg = "";
   var saveWarn = "";
 
+  var TOMB_KEY = "signal-map-v1-deleted";
+  var tombs = {};                  // id -> time it was deleted, so a deletion also syncs to the cloud
   function load() {
     try {
       var raw = JSON.parse(localStorage.getItem(LS_KEY) || "[]");
       lights = (Array.isArray(raw) ? raw : []).map(clean).filter(Boolean);
     } catch (e) { lights = []; }
+    try { tombs = JSON.parse(localStorage.getItem(TOMB_KEY) || "{}") || {}; } catch (e) { tombs = {}; }
   }
   function persist() {
-    try { localStorage.setItem(LS_KEY, JSON.stringify(lights)); saveWarn = ""; }
+    try {
+      localStorage.setItem(LS_KEY, JSON.stringify(lights));
+      localStorage.setItem(TOMB_KEY, JSON.stringify(tombs));
+      saveWarn = "";
+    }
     catch (e) { saveWarn = "瀏覽器不允許儲存，關掉頁面後記錄會消失。請關閉無痕模式再試。"; }
   }
   function clean(d) {
@@ -218,16 +239,77 @@ textarea { min-height: 110px; font-size: 13px; font-family: ui-monospace, Menlo,
       red: Math.min(600, Math.max(1, Math.round(Number(d.red)) || 1)),
       anchor: Number(d.anchor) || Date.now(),
       syncedAt: Number(d.syncedAt) || 0,
+      updatedAt: Number(d.updatedAt) || Number(d.syncedAt) || 0,
       lat: Number(d.lat), lng: Number(d.lng),
       bearing: d.bearing == null || !isFinite(d.bearing) ? null : ((Number(d.bearing) % 360) + 360) % 360
     };
   }
   function find(id) { for (var i = 0; i < lights.length; i++) if (lights[i].id === id) return lights[i]; return null; }
   function put(l) {
+    l = Object.assign({}, l, { updatedAt: Date.now() });
     var i = lights.findIndex(function (x) { return x.id === l.id; });
     if (i >= 0) lights[i] = l; else lights.push(l);
+    delete tombs[l.id];
     persist();
+    cloudSave(l);
   }
+  function removeLight(id) {
+    lights = lights.filter(function (x) { return x.id !== id; });
+    tombs[id] = Date.now();
+    persist();
+    cloudRemove(id, tombs[id]);
+  }
+
+  // ---------- cloud sync (Firebase) ----------
+  // The module script at the end of the page sets window.signalCloud once it is ready.
+  // Every record keeps updatedAt; the newer copy wins. Deletions are kept as
+  // { id, deleted: true, updatedAt } so other devices delete them too.
+  var cloudState = { configured: false, user: null, msg: "" };
+  function cloudSave(l) { if (window.signalCloud && cloudState.user) window.signalCloud.save(l); }
+  function cloudRemove(id, at) { if (window.signalCloud && cloudState.user) window.signalCloud.remove(id, at); }
+  function mergeRemote(docs) {
+    var changed = false, seen = {};
+    docs.forEach(function (r) {
+      if (!r || !r.id) return;
+      seen[r.id] = true;
+      var local = find(r.id), rAt = Number(r.updatedAt) || 0;
+      if (r.deleted) {
+        if (local && (local.updatedAt || 0) <= rAt) {
+          lights = lights.filter(function (x) { return x.id !== r.id; });
+          tombs[r.id] = rAt; changed = true;
+        } else if (local) cloudSave(local);          // edited here after it was deleted elsewhere
+        return;
+      }
+      if (tombs[r.id] && tombs[r.id] >= rAt) { cloudRemove(r.id, tombs[r.id]); return; }
+      var c = clean(r); if (!c) return;
+      if (!local || rAt > (local.updatedAt || 0)) {
+        c.updatedAt = rAt;
+        var i = lights.findIndex(function (x) { return x.id === c.id; });
+        if (i >= 0) lights[i] = c; else lights.push(c);
+        delete tombs[c.id]; changed = true;
+      } else if ((local.updatedAt || 0) > rAt) cloudSave(local);
+    });
+    // records that exist only on this device go up to the cloud
+    lights.forEach(function (l) { if (!seen[l.id]) cloudSave(l); });
+    Object.keys(tombs).forEach(function (id) { if (!seen[id]) cloudRemove(id, tombs[id]); });
+    if (changed) {
+      persist();
+      if (pinnedId && !find(pinnedId)) pinnedId = null;
+      if (autoId && !find(autoId)) autoId = null;
+      if (view !== "edit") render(); else syncMarkers();
+    }
+  }
+  window.signalMapApp = {
+    cloudChanged: function (state) {
+      var onlyMsg = Object.keys(state).length === 1 && "msg" in state;
+      Object.assign(cloudState, state);
+      if (view !== "backup") return;
+      var note = document.querySelector('.cloud [role="status"]');
+      if (onlyMsg && note) note.textContent = cloudState.msg || "";   // 只更新訊息，不清掉正在輸入的欄位
+      else render();
+    },
+    remoteDocs: mergeRemote
+  };
 
   // ---------- map ----------
   var map = L.map("map", { zoomControl: false, attributionControl: true }).setView([25.0478, 121.5319], 16);
@@ -409,11 +491,21 @@ textarea { min-height: 110px; font-size: 13px; font-family: ui-monospace, Menlo,
       else if (!pos) gpsMsg("暫時收不到 GPS 訊號，移到空曠處會比較快。");
     }, { enableHighAccuracy: true, maximumAge: 2000, timeout: 20000 });
   }
+  var ROUGH_ACC = 500;             // 公尺：超過這個就當作概略位置，不拿來判斷路口
+  var roughBefore = false;
   function onFix(g) {
     var c = g.coords;
     var first = !pos;
     pos = { lat: c.latitude, lng: c.longitude, acc: c.accuracy || 0 };
-    gpsMsg(pos.acc > 60 ? "GPS 誤差約 " + Math.round(pos.acc) + " 公尺，路口判斷可能不準。" : "");
+    // 誤差幾公里通常是手機只給「概略位置」（精確位置被關掉），不是 GPS 訊號差
+    var rough = pos.acc > ROUGH_ACC;
+    if (rough) {
+      var inApp = !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.geo);
+      gpsMsg("目前只拿到概略位置（誤差約 " + Math.round(pos.acc) + " 公尺），不會自動判斷路口。請到 iPhone「設定」" +
+        (inApp ? "> SignalMap > 位置" : "> 隱私權與安全性 > 定位服務 > Safari 網站") + "，打開「精確位置」。");
+    } else {
+      gpsMsg(pos.acc > 60 ? "GPS 誤差約 " + Math.round(pos.acc) + " 公尺，路口判斷可能不準。" : "");
+    }
     // heading: trust the device while moving, else derive from the last fix far enough away
     var h = null;
     if (c.speed != null && c.speed >= 2 && c.heading != null && isFinite(c.heading)) h = c.heading;
@@ -421,7 +513,8 @@ textarea { min-height: 110px; font-size: 13px; font-family: ui-monospace, Menlo,
       var dt = (g.timestamp - lastFix.t) / 1000;
       if (dt > 0 && dt < 15) h = bearingTo(lastFix, pos);
     }
-    if (!lastFix || dist(lastFix, pos) >= 12) lastFix = { lat: pos.lat, lng: pos.lng, t: g.timestamp };
+    if (rough) h = null;
+    else if (!lastFix || dist(lastFix, pos) >= 12) lastFix = { lat: pos.lat, lng: pos.lng, t: g.timestamp };
     heading = h;
     if (h != null) { lastHeading = h; lastHeadingAt = Date.now(); }
     if (!meDot) {
@@ -430,9 +523,10 @@ textarea { min-height: 110px; font-size: 13px; font-family: ui-monospace, Menlo,
     } else {
       meDot.setLatLng([pos.lat, pos.lng]); meRing.setLatLng([pos.lat, pos.lng]); meRing.setRadius(pos.acc);
     }
-    if (follow && view !== "edit") map.setView([pos.lat, pos.lng], first ? 17 : map.getZoom(), { animate: !first });
+    if (follow && view !== "edit") map.setView([pos.lat, pos.lng], rough ? 13 : (first || roughBefore ? 17 : map.getZoom()), { animate: !first });
+    roughBefore = rough;
     var before = autoId;
-    autoId = pickAuto();
+    autoId = rough ? null : pickAuto();
     if (view === "main" && (first || before !== autoId)) render();
     else updateDistance();
   }
@@ -512,7 +606,7 @@ textarea { min-height: 110px; font-size: 13px; font-family: ui-monospace, Menlo,
     }
     out.push(h("div", { class: "row" },
       h("button", { class: l ? "" : "primary", type: "button", onclick: function () { openEdit(null); } }, "在這裡新增路口"),
-      h("button", { type: "button", onclick: function () { view = "backup"; backupMsg = ""; render(); } }, "備份／還原")));
+      h("button", { type: "button", onclick: function () { view = "backup"; backupMsg = ""; render(); } }, "同步／備份")));
     out.push(h("p", { class: "muted", text: "秒數是依你的記錄推算，請以現場號誌為準；行駛中請勿操作手機。" }));
     return out;
   }
@@ -564,7 +658,7 @@ textarea { min-height: 110px; font-size: 13px; font-family: ui-monospace, Menlo,
       var armed = false;
       del = h("button", { class: "danger", type: "button", onclick: function () {
         if (!armed) { armed = true; del.textContent = "再按一次確定刪除"; return; }
-        lights = lights.filter(function (x) { return x.id !== d.id; }); persist();
+        removeLight(d.id);
         if (pinnedId === d.id) pinnedId = null;
         if (autoId === d.id) autoId = null;
         closeEdit();
@@ -591,14 +685,45 @@ textarea { min-height: 110px; font-size: 13px; font-family: ui-monospace, Menlo,
     ];
   }
 
+  function cloudView() {
+    var box = h("div", { class: "cloud" });
+    var note = h("p", { class: "muted", role: "status", text: cloudState.msg || "" });
+    if (!cloudState.configured) {
+      box.appendChild(h("p", { class: "muted", text: "雲端同步還沒設定，記錄只存在這台裝置。" }));
+      return box;
+    }
+    if (cloudState.user) {
+      box.appendChild(h("p", { text: "雲端同步：已登入 " + cloudState.user + "，新增、修改、刪除都會自動同步到你的其他裝置。" }));
+      box.appendChild(note);
+      box.appendChild(h("button", { type: "button", onclick: function () { window.signalCloud.signOut(); } }, "登出（這台裝置的記錄會保留）"));
+      return box;
+    }
+    var mail = h("input", { id: "c-mail", type: "email", autocomplete: "username", inputmode: "email", placeholder: "Firebase 帳號的 Email" });
+    var pass = h("input", { id: "c-pass", type: "password", autocomplete: "current-password", placeholder: "密碼" });
+    box.appendChild(h("p", { text: "登入後，記錄會存到你自己的 Firebase，手機 App 和網頁版會自動同步。" }));
+    box.appendChild(h("label", { for: "c-mail" }, "Email", mail));
+    box.appendChild(h("label", { for: "c-pass" }, "密碼", pass));
+    box.appendChild(note);
+    box.appendChild(h("button", { class: "primary", type: "button", onclick: function () {
+      if (!mail.value.trim() || !pass.value) { note.textContent = "請輸入 Email 和密碼。"; return; }
+      note.textContent = "登入中…";
+      window.signalCloud.signIn(mail.value.trim(), pass.value);
+    } }, "登入並開始同步"));
+    return box;
+  }
+
   function backupView() {
     var ta = h("textarea", { id: "f-backup", spellcheck: "false", "aria-label": "備份資料" });
     ta.value = JSON.stringify(lights);
-    var msg = h("p", { class: "muted", text: backupMsg || "記錄只存在這支手機的這個瀏覽器裡。換手機或清除瀏覽資料前，先複製或下載備份。" });
+    var msg = h("p", { class: "muted", text: backupMsg || (cloudState.user
+      ? "記錄已同步到你的 Firebase 帳號，這裡的備份可以另外留一份。"
+      : "記錄只存在這支手機的這個瀏覽器裡。換手機或清除瀏覽資料前，先複製或下載備份。") });
     return [
       h("div", { class: "head" },
-        h("h2", { text: "備份／還原（共 " + lights.length + " 個路口）" }),
+        h("h2", { text: "同步／備份（共 " + lights.length + " 個路口）" }),
         h("button", { class: "quiet", type: "button", onclick: function () { view = "main"; render(); } }, "關閉")),
+      cloudView(),
+      h("h2", { text: "備份／還原" }),
       ta, msg,
       h("div", { class: "row" },
         h("button", { type: "button", onclick: function () {
@@ -721,6 +846,61 @@ textarea { min-height: 110px; font-size: 13px; font-family: ui-monospace, Menlo,
   setInterval(tick, 200);
   startGps();
 })();
+</script>
+<script type="module">
+// ---------- 雲端同步：Firebase Auth（Email/密碼）+ Cloud Firestore ----------
+// 資料位置：users/{你的 uid}/lights/{路口 id}
+const app = window.signalMapApp;
+const cfg = window.SIGNAL_FIREBASE_CONFIG;
+if (app && cfg && cfg.apiKey) {
+  app.cloudChanged({ configured: true, msg: "連線中…" });
+  try {
+    const V = "13.5.0";
+    const { initializeApp } = await import(`https://www.gstatic.com/firebasejs/${V}/firebase-app.js`);
+    const { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut } =
+      await import(`https://www.gstatic.com/firebasejs/${V}/firebase-auth.js`);
+    const { getFirestore, collection, doc, setDoc, onSnapshot } =
+      await import(`https://www.gstatic.com/firebasejs/${V}/firebase-firestore.js`);
+    const fb = initializeApp(cfg);
+    const auth = getAuth(fb);
+    const db = getFirestore(fb);
+    let uid = null, stop = null;
+    const col = () => collection(db, "users", uid, "lights");
+    const fail = (e) => app.cloudChanged({ msg: "同步失敗：" + ((e && e.code) || (e && e.message) || "未知錯誤") + "，記錄仍留在這台裝置。" });
+    window.signalCloud = {
+      save(l) {
+        if (!uid) return;
+        setDoc(doc(col(), l.id), Object.assign({}, l, { deleted: false })).catch(fail);
+      },
+      remove(id, at) {
+        if (!uid) return;
+        setDoc(doc(col(), id), { id, deleted: true, updatedAt: at }).catch(fail);
+      },
+      signIn(mail, pass) {
+        signInWithEmailAndPassword(auth, mail, pass).catch((e) => {
+          const c = (e && e.code) || "";
+          const bad = /invalid-credential|wrong-password|user-not-found|invalid-email/.test(c);
+          app.cloudChanged({ msg: bad ? "Email 或密碼不對。" : "登入失敗：" + c });
+        });
+      },
+      signOut() { signOut(auth); }
+    };
+    onAuthStateChanged(auth, (user) => {
+      if (stop) { stop(); stop = null; }
+      uid = user ? user.uid : null;
+      if (!user) { app.cloudChanged({ user: null, msg: "" }); return; }
+      app.cloudChanged({ user: user.email || "你的帳號", msg: "同步中…" });
+      stop = onSnapshot(col(), (snap) => {
+        app.remoteDocs(snap.docs.map((d) => Object.assign({ id: d.id }, d.data())));
+        const t = new Date();
+        app.cloudChanged({ msg: "最後同步 " + t.getHours() + ":" + String(t.getMinutes()).padStart(2, "0") +
+          (snap.metadata.fromCache ? "（離線，連上網路後會補上傳）" : "") });
+      }, fail);
+    });
+  } catch (e) {
+    app.cloudChanged({ msg: "載入 Firebase 失敗（可能沒有網路），記錄仍留在這台裝置。" });
+  }
+}
 </script>
 </body>
 </html>

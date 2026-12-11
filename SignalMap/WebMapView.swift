@@ -117,6 +117,7 @@ struct WebMapView: UIViewRepresentable {
                 case .denied, .restricted:
                     sendError(code: 1, message: "沒有定位權限")
                 default:
+                    askForPreciseLocation()
                     location.startUpdatingLocation()
                 }
             } else if cmd == "stop" {
@@ -129,11 +130,20 @@ struct WebMapView: UIViewRepresentable {
             guard wantsLocation else { return }
             switch manager.authorizationStatus {
             case .authorizedWhenInUse, .authorizedAlways:
+                askForPreciseLocation()
                 manager.startUpdatingLocation()
             case .denied, .restricted:
                 sendError(code: 1, message: "沒有定位權限")
             default:
                 break
+            }
+        }
+
+        /// 使用者關掉「精確位置」時，iOS 只給誤差好幾公里的概略位置。
+        /// 這裡請 iOS 跳出「暫時允許精確位置」的詢問（說明文字在 Info.plist）。
+        private func askForPreciseLocation() {
+            if location.accuracyAuthorization == .reducedAccuracy {
+                location.requestTemporaryFullAccuracyAuthorization(withPurposeKey: "CountdownNearby")
             }
         }
 
