@@ -1,0 +1,78 @@
+# 在 GitHub 的雲端 Mac 上編譯出「未簽名」的 SignalMap.ipa，
+# 並發佈到 GitHub Releases，同時產生 SideStore 來源檔 source.json。
+#
+# SideStore 來源網址（固定不變，永遠指向最新版）：
+#   https://github.com/<帳號>/<repo>/releases/latest/download/source.json
+name: Build IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:   # 也可以在 GitHub 網頁上手動按「Run workflow」
+
+permissions:
+  contents: write      # 建立 Release 需要
+
+concurrency:           # 有新的編譯時，自動取消還在排隊 / 執行中的舊編譯
+  group: build-ipa
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15    # macos-latest 常排不到機器、排 15 分鐘就被取消，改指定版本
+    env:
+      VERSION: 1.0.${{ github.run_number }}
+      BUILD: ${{ github.run_number }}
+      TAG: build-${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安裝 XcodeGen
+        run: brew install xcodegen
+
+      - name: 產生 Xcode 專案
+        run: xcodegen generate
+
+      - name: 編譯（不簽名）
+        run: |
+          xcodebuild \
+            -project SignalMap.xcodeproj \
+            -scheme SignalMap \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            MARKETING_VERSION="$VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: 打包成 IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/SignalMap.app Payload/
+          zip -qry SignalMap.ipa Payload
+          cp SignalMap/Assets.xcassets/AppIcon.appiconset/AppIcon.png icon.png
+
+      - name: 產生 SideStore 來源檔
+        env:
+          REPO: ${{ github.repository }}
+          IPA_PATH: SignalMap.ipa
+        run: python3 .github/scripts/make_source.py
+
+      - name: 發佈到 GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" SignalMap.ipa source.json icon.png \
+            --title "紅綠燈倒數地圖 $VERSION" \
+            --notes "自動編譯 #$BUILD（commit ${GITHUB_SHA::7}）" \
+            --latest
+
+      - name: 上傳 IPA（備份）
+        uses: actions/upload-artifact@v4
+        with:
+          name: SignalMap-ipa
+          path: SignalMap.ipa

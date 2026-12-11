@@ -1,0 +1,726 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>路口紅綠燈倒數地圖</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+/* Layout idea: map fills the screen; a bottom sheet shows the countdown for the
+   signal you are approaching, picked by GPS distance and travel direction. */
+:root {
+  --bg: #eceff3;
+  --surface: #ffffff;
+  --ink: #151a21;
+  --muted: #5a6370;
+  --line: #d3d8e0;
+  --accent: #1c4fd6;
+  --accent-ink: #ffffff;
+  --go: #0b7f45;
+  --go-soft: #dcf3e6;
+  --stop: #c4301d;
+  --stop-soft: #fbe1dc;
+  --font-num: "Barlow Condensed", "Arial Narrow", "Helvetica Neue", sans-serif;
+  --font-body: "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", system-ui, sans-serif;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0e1116;
+    --surface: #181c23;
+    --ink: #f0f2f5;
+    --muted: #98a1ae;
+    --line: #2a303a;
+    --accent: #86a8ff;
+    --accent-ink: #0e1116;
+    --go: #3fd985;
+    --go-soft: #12301f;
+    --stop: #ff7360;
+    --stop-soft: #3a1915;
+    color-scheme: dark;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  display: flex; flex-direction: column;
+  background: var(--bg); color: var(--ink);
+  font-family: var(--font-body); font-size: 16px; line-height: 1.5;
+  -webkit-text-size-adjust: 100%;
+}
+#mapwrap { position: relative; flex: 1 1 auto; min-height: 30%; }
+#map { position: absolute; inset: 0; background: var(--line); }
+#gps {
+  position: absolute; z-index: 500; top: 10px; left: 10px; right: 64px;
+  display: none; padding: 8px 12px; border-radius: 10px;
+  background: var(--surface); color: var(--ink); border: 1px solid var(--line);
+  font-size: 14px; box-shadow: 0 2px 8px rgba(0,0,0,.18);
+}
+#gps.show { display: block; }
+#locate {
+  position: absolute; z-index: 500; right: 10px; top: 10px;
+  width: 48px; height: 48px; padding: 0; border-radius: 50%;
+  box-shadow: 0 2px 8px rgba(0,0,0,.18); font-size: 13px; font-weight: 700;
+}
+#locate[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+
+#sheet {
+  flex: 0 0 auto; max-height: 68%; overflow-y: auto;
+  background: var(--surface); border-top: 1px solid var(--line);
+  padding: 14px 16px 18px;
+  display: flex; flex-direction: column; gap: 12px;
+}
+h1 { font-size: 18px; font-weight: 700; margin: 0; overflow-wrap: anywhere; }
+h2 { font-size: 16px; font-weight: 700; margin: 0; }
+p { margin: 0; }
+.muted { color: var(--muted); font-size: 14px; }
+.head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+button {
+  font: inherit; color: inherit; border: 1px solid var(--line); background: var(--surface);
+  border-radius: 10px; padding: 10px 14px; min-height: 46px; cursor: pointer; font-weight: 500;
+}
+button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 700; }
+button.go { background: var(--go); color: var(--surface); border-color: var(--go); font-weight: 700; }
+button.stop { background: var(--stop); color: var(--surface); border-color: var(--stop); font-weight: 700; }
+button.quiet { border-color: transparent; background: transparent; color: var(--accent); padding-left: 4px; padding-right: 4px; }
+button.danger { color: var(--stop); }
+.row { display: flex; gap: 8px; flex-wrap: wrap; }
+.row > * { flex: 1 1 0; min-width: 100px; }
+
+.now { display: flex; align-items: center; gap: 14px; }
+.now .big {
+  flex: none; min-width: 2.1ch; text-align: center;
+  font-family: var(--font-num); font-weight: 600; font-size: 96px; line-height: .9;
+  font-variant-numeric: tabular-nums;
+}
+.now .side { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.chip { align-self: flex-start; font-size: 15px; font-weight: 700; padding: 2px 12px; border-radius: 999px; }
+[data-state="go"] .chip { background: var(--go-soft); color: var(--go); }
+[data-state="stop"] .chip { background: var(--stop-soft); color: var(--stop); }
+[data-state="go"] .big { color: var(--go); }
+[data-state="stop"] .big { color: var(--stop); }
+.facts { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+
+label { display: flex; flex-direction: column; gap: 5px; font-size: 14px; font-weight: 500; }
+label.check { flex-direction: row; align-items: center; gap: 10px; font-weight: 400; }
+label.check input { width: 22px; height: 22px; min-height: 0; flex: none; }
+input, textarea {
+  font: inherit; color: var(--ink); background: var(--bg);
+  border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; min-height: 46px; width: 100%;
+}
+textarea { min-height: 110px; font-size: 13px; font-family: ui-monospace, Menlo, Consolas, monospace; }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.notice { font-size: 14px; border-radius: 10px; padding: 8px 12px; background: var(--stop-soft); color: var(--stop); font-weight: 500; }
+
+/* map markers */
+.mk {
+  width: 40px; height: 40px; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  font-family: var(--font-num); font-weight: 600; font-size: 20px; font-variant-numeric: tabular-nums;
+  color: #fff; border: 3px solid #fff; box-shadow: 0 1px 6px rgba(0,0,0,.45);
+  background: #6b7480;
+}
+.mk[data-state="go"] { background: #0b7f45; }
+.mk[data-state="stop"] { background: #c4301d; }
+.mk.active { width: 48px; height: 48px; margin: -4px; font-size: 24px; border-color: #151a21; }
+.pinmk { width: 26px; height: 26px; border-radius: 50% 50% 50% 0; transform: rotate(-45deg); background: #1c4fd6; border: 3px solid #fff; box-shadow: 0 1px 6px rgba(0,0,0,.45); }
+.leaflet-container { font-family: var(--font-body); }
+</style>
+</head>
+<body>
+<div id="mapwrap">
+  <div id="map"></div>
+  <div id="gps" role="status"></div>
+  <button id="locate" type="button" aria-pressed="true" aria-label="地圖跟著我的位置">定位</button>
+</div>
+<section id="sheet" aria-live="off"></section>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  // ---------- pure helpers ----------
+  // A signal: anchor (ms, a moment it turned green), green (s), red (s, yellow included),
+  // lat/lng, and optionally bearing (travel direction in degrees it applies to).
+  function phase(l, now) {
+    var cycle = l.green + l.red;
+    var t = ((now - l.anchor) / 1000) % cycle;
+    if (t < 0) t += cycle;
+    return t < l.green ? { state: "go", left: l.green - t } : { state: "stop", left: cycle - t };
+  }
+  var RAD = Math.PI / 180;
+  function dist(a, b) {            // metres
+    var dLat = (b.lat - a.lat) * RAD, dLng = (b.lng - a.lng) * RAD;
+    var s = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+            Math.cos(a.lat * RAD) * Math.cos(b.lat * RAD) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+    return 6371000 * 2 * Math.atan2(Math.sqrt(s), Math.sqrt(1 - s));
+  }
+  function bearingTo(a, b) {       // degrees, 0 = north
+    var y = Math.sin((b.lng - a.lng) * RAD) * Math.cos(b.lat * RAD);
+    var x = Math.cos(a.lat * RAD) * Math.sin(b.lat * RAD) -
+            Math.sin(a.lat * RAD) * Math.cos(b.lat * RAD) * Math.cos((b.lng - a.lng) * RAD);
+    return (Math.atan2(y, x) / RAD + 360) % 360;
+  }
+  function angDiff(a, b) { var d = Math.abs(a - b) % 360; return d > 180 ? 360 - d : d; }
+  var DIRS = ["北", "東北", "東", "東南", "南", "西南", "西", "西北"];
+  function dirName(deg) { return DIRS[Math.round(deg / 45) % 8]; }
+  function ago(ms, now) {
+    if (!ms) return "尚未校正";
+    var m = Math.floor((now - ms) / 60000);
+    if (m < 1) return "剛剛校正";
+    if (m < 60) return m + " 分鐘前校正";
+    var hr = Math.floor(m / 60);
+    if (hr < 24) return hr + " 小時前校正";
+    return Math.floor(hr / 24) + " 天前校正";
+  }
+  var LABEL = { go: "綠燈", stop: "紅燈" };
+  var NEAR = 250;                  // metres: show a signal when this close
+  var NEAR_STILL = 80;             // metres: when not moving and nothing was shown yet
+
+  // ---------- state ----------
+  var sheet = document.getElementById("sheet");
+  var gpsBox = document.getElementById("gps");
+  var locateBtn = document.getElementById("locate");
+  var LS_KEY = "signal-map-v1";
+  var lights = [];
+  var pos = null;                  // {lat, lng, acc}
+  var heading = null;              // degrees while moving, else null
+  var lastFix = null;              // for computing heading from movement
+  var lastHeading = null;          // most recent known heading, kept while stopped
+  var lastHeadingAt = 0;
+  var follow = true;
+  var autoId = null;               // signal picked by GPS
+  var pinnedId = null;             // signal the user tapped
+  var view = "main";               // main | edit | backup
+  var draft = null;
+  var formError = "";
+  var backupMsg = "";
+  var saveWarn = "";
+
+  function load() {
+    try {
+      var raw = JSON.parse(localStorage.getItem(LS_KEY) || "[]");
+      lights = (Array.isArray(raw) ? raw : []).map(clean).filter(Boolean);
+    } catch (e) { lights = []; }
+  }
+  function persist() {
+    try { localStorage.setItem(LS_KEY, JSON.stringify(lights)); saveWarn = ""; }
+    catch (e) { saveWarn = "瀏覽器不允許儲存，關掉頁面後記錄會消失。請關閉無痕模式再試。"; }
+  }
+  function clean(d) {
+    if (!d || !isFinite(d.lat) || !isFinite(d.lng)) return null;
+    return {
+      id: String(d.id || ("l" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6))),
+      name: String(d.name == null ? "未命名路口" : d.name).slice(0, 60),
+      green: Math.min(600, Math.max(1, Math.round(Number(d.green)) || 1)),
+      red: Math.min(600, Math.max(1, Math.round(Number(d.red)) || 1)),
+      anchor: Number(d.anchor) || Date.now(),
+      syncedAt: Number(d.syncedAt) || 0,
+      lat: Number(d.lat), lng: Number(d.lng),
+      bearing: d.bearing == null || !isFinite(d.bearing) ? null : ((Number(d.bearing) % 360) + 360) % 360
+    };
+  }
+  function find(id) { for (var i = 0; i < lights.length; i++) if (lights[i].id === id) return lights[i]; return null; }
+  function put(l) {
+    var i = lights.findIndex(function (x) { return x.id === l.id; });
+    if (i >= 0) lights[i] = l; else lights.push(l);
+    persist();
+  }
+
+  // ---------- map ----------
+  var map = L.map("map", { zoomControl: false, attributionControl: true }).setView([25.0478, 121.5319], 16);
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    maxZoom: 19,
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> 貢獻者'
+  }).addTo(map);
+  var meDot = null, meRing = null, draftPin = null;
+  var markers = {};
+  map.on("dragstart", function () { setFollow(false); });
+  function setFollow(on) {
+    follow = on;
+    locateBtn.setAttribute("aria-pressed", on ? "true" : "false");
+    if (on && pos) map.setView([pos.lat, pos.lng], Math.max(map.getZoom(), 17));
+  }
+  locateBtn.addEventListener("click", function () { setFollow(true); });
+
+  function syncMarkers() {
+    var seen = {};
+    lights.forEach(function (l) {
+      seen[l.id] = true;
+      var hidden = view === "edit" && draft && draft.id === l.id;
+      if (hidden) { if (markers[l.id]) { map.removeLayer(markers[l.id]); delete markers[l.id]; } return; }
+      if (!markers[l.id]) {
+        markers[l.id] = L.marker([l.lat, l.lng], {
+          icon: L.divIcon({ className: "", iconSize: [40, 40], iconAnchor: [20, 20],
+            html: '<div class="mk" data-live="' + l.id.replace(/[^\w-]/g, "") + '"><span data-part="secs"></span></div>' }),
+          keyboard: false
+        }).addTo(map).on("click", function () {
+          if (view !== "main") return;
+          pinnedId = l.id; render();
+        });
+      } else {
+        markers[l.id].setLatLng([l.lat, l.lng]);
+      }
+    });
+    Object.keys(markers).forEach(function (id) {
+      if (!seen[id]) { map.removeLayer(markers[id]); delete markers[id]; }
+    });
+    var act = activeId();
+    Object.keys(markers).forEach(function (id) {
+      var el = markers[id].getElement(); if (!el) return;
+      var mk = el.querySelector(".mk"); if (mk) mk.classList.toggle("active", id === act);
+    });
+  }
+  function showDraftPin() {
+    if (draftPin) { map.removeLayer(draftPin); draftPin = null; }
+    if (view !== "edit" || !draft) return;
+    draftPin = L.marker([draft.lat, draft.lng], {
+      draggable: true,
+      icon: L.divIcon({ className: "", iconSize: [26, 26], iconAnchor: [13, 26], html: '<div class="pinmk"></div>' })
+    }).addTo(map).on("dragend", function () {
+      snapSeq++;                     // a manual move wins over a pending lookup
+      var p = draftPin.getLatLng(); draft.lat = p.lat; draft.lng = p.lng;
+      setSnapMsg("已移動圖釘。");
+    });
+    map.setView([draft.lat, draft.lng], Math.max(map.getZoom(), 18));
+  }
+  map.on("click", function (e) {
+    if (view !== "edit" || !draft) return;
+    snapSeq++;
+    draft.lat = e.latlng.lat; draft.lng = e.latlng.lng;
+    if (draftPin) draftPin.setLatLng(e.latlng);
+    setSnapMsg("已移動圖釘。");
+  });
+
+  // ---------- snap a new pin to the nearest intersection (OpenStreetMap data via Overpass) ----------
+  var OVERPASS = ["https://overpass-api.de/api/interpreter",
+                  "https://overpass.private.coffee/api/interpreter",
+                  "https://maps.mail.ru/osm/tools/overpass/api/interpreter"];
+  var ROADS = "^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)$";
+  var SNAP_R = 150;                // metres searched around the pin
+  var snapSeq = 0;
+  function overpass(q, i) {
+    i = i || 0;
+    var ctl = typeof AbortController === "function" ? new AbortController() : null;
+    var timer = setTimeout(function () { if (ctl) ctl.abort(); }, 8000);
+    return fetch(OVERPASS[i], {
+      method: "POST", body: "data=" + encodeURIComponent(q),
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      signal: ctl ? ctl.signal : undefined
+    }).then(function (r) {
+      clearTimeout(timer);
+      if (!r.ok) throw new Error("http " + r.status);
+      return r.json();
+    }).catch(function (e) {
+      clearTimeout(timer);
+      if (i + 1 < OVERPASS.length) return overpass(q, i + 1);
+      throw e;
+    });
+  }
+  function findJunction(origin, hdg) {
+    var at = "(around:" + SNAP_R + "," + origin.lat.toFixed(6) + "," + origin.lng.toFixed(6) + ")";
+    var q = '[out:json][timeout:10];(node["highway"="traffic_signals"]' + at + ';way["highway"~"' + ROADS + '"]' + at + ';);out body;>;out skel qt;';
+    return overpass(q).then(function (res) { return pickJunction(res.elements || [], origin, hdg); });
+  }
+  // Pure: from OSM elements, find the signalised intersection ahead of `origin`
+  // (or, failing that, the nearest road junction ahead).
+  function pickJunction(els, origin, hdg) {
+    var nodes = {}, signals = [], wayKeys = {}, wayNames = {};
+    els.forEach(function (e) {
+      if (e.type !== "node") return;
+      if (!nodes[e.id]) nodes[e.id] = { lat: e.lat, lng: e.lon };
+      if (e.tags && e.tags.highway === "traffic_signals") signals.push(e.id);
+    });
+    els.forEach(function (e) {
+      if (e.type !== "way" || !e.nodes) return;
+      var name = (e.tags && (e.tags.name || e.tags.ref)) || "";
+      var key = name || ("w" + e.id);   // segments of one named road count once
+      e.nodes.forEach(function (n) {
+        (wayKeys[n] = wayKeys[n] || {})[key] = true;
+        if (name) (wayNames[n] = wayNames[n] || {})[name] = true;
+      });
+    });
+    var pts = [], seen = {};
+    signals.forEach(function (id) { if (nodes[id] && !seen[id]) { seen[id] = 1; pts.push({ id: id, signal: true }); } });
+    Object.keys(wayKeys).forEach(function (id) {
+      if (!seen[id] && nodes[id] && Object.keys(wayKeys[id]).length >= 2) { seen[id] = 1; pts.push({ id: id, signal: false }); }
+    });
+    // merge points within 40 m: a big junction has several nodes (dual carriageways, one signal per approach)
+    var groups = [];
+    pts.forEach(function (p) {
+      var n = nodes[p.id], g = null;
+      for (var i = 0; i < groups.length; i++) if (dist(groups[i], n) < 40) { g = groups[i]; break; }
+      if (!g) { g = { lat: n.lat, lng: n.lng, sLat: 0, sLng: 0, k: 0, signal: false, names: {} }; groups.push(g); }
+      g.sLat += n.lat; g.sLng += n.lng; g.k++; g.lat = g.sLat / g.k; g.lng = g.sLng / g.k;
+      if (p.signal) g.signal = true;
+      Object.keys(wayNames[p.id] || {}).forEach(function (nm) { g.names[nm] = true; });
+    });
+    function ahead(g) {
+      if (hdg == null) return true;
+      return dist(origin, g) < 25 || angDiff(bearingTo(origin, g), hdg) <= 80;
+    }
+    function nearest(list, max) {
+      var best = null, bd = Infinity;
+      list.forEach(function (g) { var d = dist(origin, g); if (d <= max && d < bd && ahead(g)) { best = g; bd = d; } });
+      return best;
+    }
+    var best = nearest(groups.filter(function (g) { return g.signal; }), SNAP_R) || nearest(groups, 100);
+    if (!best) return null;
+    var names = Object.keys(best.names).slice(0, 2);
+    return { lat: best.lat, lng: best.lng, signal: best.signal, d: dist(origin, best),
+             name: names.length >= 2 ? names.join("／") : (names[0] || "") };
+  }
+  function setSnapMsg(t) {
+    if (draft) draft.snapMsg = t;
+    var el = document.getElementById("f-snap"); if (el) el.textContent = t;
+  }
+  function snapDraft() {
+    var d = draft; if (!d) return;
+    var my = ++snapSeq, hdg = recentHeading();
+    setSnapMsg("正在找最近的路口…");
+    findJunction({ lat: d.lat, lng: d.lng }, hdg).then(function (j) {
+      if (my !== snapSeq || draft !== d) return;
+      if (!j) { setSnapMsg("附近 " + SNAP_R + " 公尺內找不到路口資料，圖釘留在原處，請拖曳或點地圖放到路口中央。"); return; }
+      d.lat = j.lat; d.lng = j.lng;
+      if (draftPin) draftPin.setLatLng([j.lat, j.lng]);
+      map.setView([j.lat, j.lng], Math.max(map.getZoom(), 18));
+      if (!(d.name || "").trim() && j.name) {
+        d.name = j.name + (hdg != null ? " 往" + dirName(hdg) : "");
+        var ni = document.getElementById("f-name"); if (ni) ni.value = d.name;
+      }
+      setSnapMsg((j.signal ? "已對到最近的號誌路口" : "附近沒有號誌資料，已對到最近的路口") +
+        "（移動約 " + Math.round(j.d) + " 公尺）。位置不對可以拖曳圖釘或點地圖。");
+    }, function () {
+      if (my !== snapSeq || draft !== d) return;
+      setSnapMsg("查不到路口資料（可能是網路問題），請拖曳圖釘或點地圖放到路口中央，或稍後按「對齊附近路口」。");
+    });
+  }
+
+  // ---------- GPS ----------
+  function gpsMsg(text) { gpsBox.textContent = text || ""; gpsBox.classList.toggle("show", !!text); }
+  function startGps() {
+    if (!("geolocation" in navigator)) { gpsMsg("這個瀏覽器不支援定位，仍可點地圖上的路口看倒數。"); return; }
+    if (!window.isSecureContext) { gpsMsg("定位需要 https 網址。請把這個檔案放到 https 網站再開啟。"); return; }
+    gpsMsg("正在取得你的位置…");
+    navigator.geolocation.watchPosition(onFix, function (err) {
+      if (err.code === 1) gpsMsg("沒有定位權限。請在瀏覽器設定允許這個網站使用位置。");
+      else if (!pos) gpsMsg("暫時收不到 GPS 訊號，移到空曠處會比較快。");
+    }, { enableHighAccuracy: true, maximumAge: 2000, timeout: 20000 });
+  }
+  function onFix(g) {
+    var c = g.coords;
+    var first = !pos;
+    pos = { lat: c.latitude, lng: c.longitude, acc: c.accuracy || 0 };
+    gpsMsg(pos.acc > 60 ? "GPS 誤差約 " + Math.round(pos.acc) + " 公尺，路口判斷可能不準。" : "");
+    // heading: trust the device while moving, else derive from the last fix far enough away
+    var h = null;
+    if (c.speed != null && c.speed >= 2 && c.heading != null && isFinite(c.heading)) h = c.heading;
+    else if (lastFix && dist(lastFix, pos) >= 12) {
+      var dt = (g.timestamp - lastFix.t) / 1000;
+      if (dt > 0 && dt < 15) h = bearingTo(lastFix, pos);
+    }
+    if (!lastFix || dist(lastFix, pos) >= 12) lastFix = { lat: pos.lat, lng: pos.lng, t: g.timestamp };
+    heading = h;
+    if (h != null) { lastHeading = h; lastHeadingAt = Date.now(); }
+    if (!meDot) {
+      meRing = L.circle([pos.lat, pos.lng], { radius: pos.acc, color: "#1c4fd6", weight: 1, fillOpacity: 0.12, interactive: false }).addTo(map);
+      meDot = L.circleMarker([pos.lat, pos.lng], { radius: 8, color: "#fff", weight: 3, fillColor: "#1c4fd6", fillOpacity: 1, interactive: false }).addTo(map);
+    } else {
+      meDot.setLatLng([pos.lat, pos.lng]); meRing.setLatLng([pos.lat, pos.lng]); meRing.setRadius(pos.acc);
+    }
+    if (follow && view !== "edit") map.setView([pos.lat, pos.lng], first ? 17 : map.getZoom(), { animate: !first });
+    var before = autoId;
+    autoId = pickAuto();
+    if (view === "main" && (first || before !== autoId)) render();
+    else updateDistance();
+  }
+  // Pick the signal ahead of the user: close enough, on the user's travel direction,
+  // and recorded for that direction. While stopped, keep whatever was showing.
+  function pickAuto() {
+    if (!pos) return null;
+    var best = null, bestD = Infinity;
+    if (heading == null) {
+      var cur = find(autoId);
+      if (cur && dist(pos, cur) <= NEAR) return cur.id;
+      lights.forEach(function (l) {
+        var d = dist(pos, l);
+        if (d <= NEAR_STILL && d < bestD) { best = l; bestD = d; }
+      });
+      return best ? best.id : null;
+    }
+    lights.forEach(function (l) {
+      var d = dist(pos, l);
+      if (d > NEAR) return;
+      if (l.bearing != null && angDiff(l.bearing, heading) > 60) return;       // other approach
+      if (d > 40 && angDiff(bearingTo(pos, l), heading) > 75) return;           // behind or beside
+      if (d < bestD) { best = l; bestD = d; }
+    });
+    return best ? best.id : null;
+  }
+  function activeId() { return pinnedId && find(pinnedId) ? pinnedId : (autoId && find(autoId) ? autoId : null); }
+
+  // ---------- DOM helper ----------
+  function h(tag, attrs) {
+    var el = document.createElement(tag), k, i;
+    attrs = attrs || {};
+    for (k in attrs) {
+      if (k === "text") el.textContent = attrs[k];
+      else if (k.slice(0, 2) === "on") { if (attrs[k]) el.addEventListener(k.slice(2), attrs[k]); }
+      else if (attrs[k] !== false && attrs[k] != null) el.setAttribute(k, attrs[k]);
+    }
+    for (i = 2; i < arguments.length; i++) {
+      var c = arguments[i];
+      if (c == null || c === false) continue;
+      el.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
+    }
+    return el;
+  }
+
+  // ---------- views ----------
+  function mainView() {
+    var l = find(activeId());
+    var out = [];
+    if (saveWarn) out.push(h("p", { class: "notice", text: saveWarn }));
+    if (l) {
+      var pinned = pinnedId === l.id;
+      out.push(
+        h("div", { class: "head" },
+          h("h1", { text: l.name }),
+          h("button", { class: "quiet", type: "button", onclick: function () { openEdit(l); } }, "編輯")),
+        h("div", { class: "now", "data-live": l.id },
+          h("div", { class: "big", "data-part": "secs" }),
+          h("div", { class: "side" },
+            h("span", { class: "chip", "data-part": "label" }),
+            h("span", { class: "facts", id: "distline", text: distText(l) }),
+            h("span", { class: "facts", text: "綠 " + l.green + " · 紅 " + l.red + " 秒" + (l.bearing != null ? " · 往" + dirName(l.bearing) : "") }),
+            h("span", { class: "facts", "data-part": "ago", text: ago(l.syncedAt, Date.now()) }))),
+        h("button", { class: "go", type: "button", onclick: function () { resync(l.id); } }, "現在轉綠了（重新對時）"),
+        h("div", { class: "row" },
+          h("button", { type: "button", onclick: function () { nudge(l.id, -1000); } }, "倒數少 1 秒"),
+          h("button", { type: "button", onclick: function () { nudge(l.id, 1000); } }, "倒數多 1 秒")),
+        pinned ? h("button", { type: "button", onclick: function () { pinnedId = null; render(); } }, "改回依位置自動顯示") : null
+      );
+    } else {
+      out.push(
+        h("h1", { text: lights.length ? "附近沒有記錄過的路口" : "還沒有記錄任何路口" }),
+        h("p", { class: "muted", text: lights.length
+          ? "接近記錄過的路口 " + NEAR + " 公尺內會自動顯示倒數，也可以直接點地圖上的圓點。"
+          : "停在路口時按下面的按鈕，量一次紅綠燈秒數，之後經過就會自動倒數。" })
+      );
+    }
+    out.push(h("div", { class: "row" },
+      h("button", { class: l ? "" : "primary", type: "button", onclick: function () { openEdit(null); } }, "在這裡新增路口"),
+      h("button", { type: "button", onclick: function () { view = "backup"; backupMsg = ""; render(); } }, "備份／還原")));
+    out.push(h("p", { class: "muted", text: "秒數是依你的記錄推算，請以現場號誌為準；行駛中請勿操作手機。" }));
+    return out;
+  }
+  function distText(l) {
+    if (!pos) return "尚未定位";
+    var d = dist(pos, l);
+    return "距離 " + (d < 1000 ? Math.round(d / 5) * 5 + " 公尺" : (d / 1000).toFixed(1) + " 公里");
+  }
+  function updateDistance() {
+    var el = document.getElementById("distline"), l = find(activeId());
+    if (el && l && view === "main") { var t = distText(l); if (el.textContent !== t) el.textContent = t; }
+  }
+
+  function editView() {
+    var d = draft;
+    var nameIn = h("input", { id: "f-name", type: "text", maxlength: "60", value: d.name, placeholder: "例如：忠孝敦化 往東",
+      oninput: function () { d.name = nameIn.value; } });
+    var greenIn = h("input", { id: "f-green", type: "number", inputmode: "numeric", min: "1", max: "600", value: d.green || "",
+      oninput: function () { d.green = Math.round(Number(greenIn.value)) || 0; } });
+    var redIn = h("input", { id: "f-red", type: "number", inputmode: "numeric", min: "1", max: "600", value: d.red || "",
+      oninput: function () { d.red = Math.round(Number(redIn.value)) || 0; } });
+    var status = h("p", { class: "muted", id: "f-status", text: tapStatus() });
+    function tapStatus() {
+      if (d.redTap) return "已記下綠燈 " + d.green + " 秒。下一次轉綠時再按「轉綠了」，就會算出紅燈秒數。";
+      if (d.tapped) return "已對時。轉紅時按「轉紅了」可量出綠燈秒數；秒數已填好就可以儲存。";
+      if (d.id) return "要重新量秒數或對時，在轉綠的瞬間按「轉綠了」。";
+      return "在燈號轉綠的瞬間按「轉綠了」開始；有秒數顯示器的路口可直接填秒數再對時。";
+    }
+    function tapGreen() {
+      var now = Date.now();
+      if (d.redTap && d.anchor && now - d.redTap < 600000) { d.red = Math.max(1, Math.round((now - d.redTap) / 1000)); redIn.value = d.red; }
+      d.anchor = now; d.tapped = true; d.redTap = 0; status.textContent = tapStatus();
+    }
+    function tapRed() {
+      if (!d.tapped) { status.textContent = "請先在轉綠的瞬間按「轉綠了」。"; return; }
+      var now = Date.now();
+      d.green = Math.max(1, Math.round((now - d.anchor) / 1000)); greenIn.value = d.green;
+      d.redTap = now; status.textContent = tapStatus();
+    }
+    var dirBox = null;
+    if (d.bearingOption != null) {
+      var cb = h("input", { id: "f-dir", type: "checkbox", onchange: function () { d.useBearing = cb.checked; } });
+      cb.checked = !!d.useBearing;
+      dirBox = h("label", { class: "check", for: "f-dir" }, cb,
+        h("span", { text: "只在往" + dirName(d.bearingOption) + "行駛時顯示（同路口其他方向請另外建立）" }));
+    }
+    var del = null;
+    if (d.id) {
+      var armed = false;
+      del = h("button", { class: "danger", type: "button", onclick: function () {
+        if (!armed) { armed = true; del.textContent = "再按一次確定刪除"; return; }
+        lights = lights.filter(function (x) { return x.id !== d.id; }); persist();
+        if (pinnedId === d.id) pinnedId = null;
+        if (autoId === d.id) autoId = null;
+        closeEdit();
+      } }, "刪除這個路口");
+    }
+    return [
+      h("div", { class: "head" },
+        h("h2", { text: d.id ? "編輯路口" : "新增路口" }),
+        h("button", { class: "quiet", type: "button", onclick: closeEdit }, "取消")),
+      h("p", { class: "muted", id: "f-snap", "aria-live": "polite", text: d.snapMsg || "藍色圖釘是路口位置，可以拖曳或點地圖移動。" }),
+      h("button", { type: "button", onclick: function () { snapDraft(); } }, "對齊附近路口"),
+      h("label", { for: "f-name" }, "路口名稱", nameIn),
+      h("div", { class: "row" },
+        h("button", { class: "go", type: "button", onclick: tapGreen }, "轉綠了"),
+        h("button", { class: "stop", type: "button", onclick: tapRed }, "轉紅了")),
+      status,
+      h("div", { class: "two" },
+        h("label", { for: "f-green" }, "綠燈秒數", greenIn),
+        h("label", { for: "f-red" }, "紅燈秒數（含黃燈）", redIn)),
+      dirBox,
+      formError ? h("p", { class: "notice", role: "alert", text: formError }) : null,
+      h("button", { class: "primary", type: "button", onclick: submit }, "儲存"),
+      del
+    ];
+  }
+
+  function backupView() {
+    var ta = h("textarea", { id: "f-backup", spellcheck: "false", "aria-label": "備份資料" });
+    ta.value = JSON.stringify(lights);
+    var msg = h("p", { class: "muted", text: backupMsg || "記錄只存在這支手機的這個瀏覽器裡。換手機或清除瀏覽資料前，先複製或下載備份。" });
+    return [
+      h("div", { class: "head" },
+        h("h2", { text: "備份／還原（共 " + lights.length + " 個路口）" }),
+        h("button", { class: "quiet", type: "button", onclick: function () { view = "main"; render(); } }, "關閉")),
+      ta, msg,
+      h("div", { class: "row" },
+        h("button", { type: "button", onclick: function () {
+          var done = function () { msg.textContent = "已複製，可以貼到記事本或傳給自己。"; };
+          var fail = function () { ta.focus(); ta.select(); msg.textContent = "無法自動複製，請長按上面的文字自行複製。"; };
+          try { navigator.clipboard.writeText(ta.value).then(done, fail); } catch (e) { fail(); }
+        } }, "複製"),
+        h("button", { type: "button", onclick: function () {
+          try {
+            var a = h("a", { href: URL.createObjectURL(new Blob([ta.value], { type: "application/json" })), download: "路口倒數備份.json" });
+            document.body.appendChild(a); a.click(); a.remove();
+            msg.textContent = "已下載備份檔。";
+          } catch (e) { msg.textContent = "下載失敗，請改用複製。"; }
+        } }, "下載檔案")),
+      h("button", { class: "primary", type: "button", onclick: function () {
+        var arr;
+        try { arr = JSON.parse(ta.value); } catch (e) { arr = null; }
+        if (!Array.isArray(arr)) { msg.textContent = "格式不對：請把先前複製的備份文字完整貼到上面的框裡。"; return; }
+        var ok = arr.map(clean).filter(Boolean);
+        if (!ok.length && arr.length) { msg.textContent = "備份裡沒有可用的路口資料。"; return; }
+        var added = 0;
+        ok.forEach(function (l) { if (!find(l.id)) added++; put(l); });
+        backupMsg = "已匯入 " + ok.length + " 個路口（新增 " + added + " 個）。";
+        render();
+      } }, "把框裡的資料匯入")
+    ];
+  }
+
+  // ---------- actions ----------
+  function openEdit(l) {
+    if (l) {
+      draft = { id: l.id, name: l.name, green: l.green, red: l.red, anchor: l.anchor, syncedAt: l.syncedAt,
+        lat: l.lat, lng: l.lng, tapped: false, redTap: 0,
+        bearingOption: l.bearing != null ? l.bearing : lastHeading, useBearing: l.bearing != null };
+    } else {
+      var c = pos || map.getCenter();
+      draft = { id: null, name: "", green: 0, red: 0, anchor: 0, syncedAt: 0,
+        lat: c.lat, lng: c.lng, tapped: false, redTap: 0,
+        bearingOption: lastHeading, useBearing: lastHeading != null };
+    }
+    formError = ""; view = "edit"; render(); sheet.scrollTop = 0;
+    if (!l) snapDraft();
+  }
+  function recentHeading() {
+    return lastHeading != null && Date.now() - lastHeadingAt < 120000 ? lastHeading : null;
+  }
+  function closeEdit() { draft = null; formError = ""; view = "main"; render(); if (follow && pos) map.setView([pos.lat, pos.lng]); }
+  function submit() {
+    var d = draft, name = (d.name || "").trim();
+    if (!name) formError = "請輸入路口名稱。";
+    else if (!(d.green >= 1) || !(d.red >= 1)) formError = "請填入綠燈和紅燈秒數，或用「轉綠了／轉紅了」量一次。";
+    else if (!d.anchor) formError = "還沒對時：請在燈號轉綠的瞬間按一次「轉綠了」。";
+    else formError = "";
+    if (formError) { render(); return; }
+    var l = clean({
+      id: d.id, name: name, green: d.green, red: d.red, anchor: d.anchor,
+      syncedAt: d.tapped ? d.anchor : (d.syncedAt || d.anchor),
+      lat: d.lat, lng: d.lng,
+      bearing: d.useBearing && d.bearingOption != null ? d.bearingOption : null
+    });
+    put(l);
+    pinnedId = l.id;            // keep showing it right after saving
+    closeEdit();
+  }
+  function resync(id) {
+    var l = find(id); if (!l) return;
+    var now = Date.now();
+    put(Object.assign({}, l, { anchor: now, syncedAt: now }));
+    tick();
+  }
+  function nudge(id, ms) {
+    var l = find(id); if (!l) return;
+    put(Object.assign({}, l, { anchor: l.anchor + ms, syncedAt: Date.now() }));
+    tick();
+  }
+
+  // ---------- render + tick ----------
+  function render() {
+    var parts = view === "edit" && draft ? editView() : view === "backup" ? backupView() : mainView();
+    sheet.textContent = "";
+    parts.forEach(function (p) { if (p) sheet.appendChild(p); });
+    syncMarkers();
+    showDraftPin();
+    map.invalidateSize();
+    tick();
+  }
+  function tick() {
+    var now = Date.now();
+    var nodes = document.querySelectorAll("[data-live]");
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i], l = find(el.getAttribute("data-live"));
+      if (!l) continue;
+      var p = phase(l, now), txt = String(Math.ceil(p.left));
+      if (el.getAttribute("data-state") !== p.state) el.setAttribute("data-state", p.state);
+      var secs = el.querySelector('[data-part="secs"]'), label = el.querySelector('[data-part="label"]'), a = el.querySelector('[data-part="ago"]');
+      if (secs && secs.textContent !== txt) secs.textContent = txt;
+      if (label && label.textContent !== LABEL[p.state]) label.textContent = LABEL[p.state];
+      if (a) { var t = ago(l.syncedAt, now); if (a.textContent !== t) a.textContent = t; }
+    }
+  }
+
+  // keep the screen on while the page is open, where the browser allows it
+  var wake = null;
+  function keepAwake() {
+    try {
+      if (navigator.wakeLock && document.visibilityState === "visible") {
+        navigator.wakeLock.request("screen").then(function (w) { wake = w; }, function () {});
+      }
+    } catch (e) {}
+  }
+  document.addEventListener("visibilitychange", keepAwake);
+  document.addEventListener("click", function once() { keepAwake(); document.removeEventListener("click", once); });
+  window.addEventListener("resize", function () { map.invalidateSize(); });
+
+  load();
+  render();
+  if (lights.length) {
+    try { map.fitBounds(L.latLngBounds(lights.map(function (l) { return [l.lat, l.lng]; })).pad(0.3), { maxZoom: 17 }); } catch (e) {}
+  }
+  setInterval(tick, 200);
+  startGps();
+})();
+</script>
+</body>
+</html>

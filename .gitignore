@@ -1,0 +1,8 @@
+# XcodeGen 產生的專案（由 project.yml 產生，不用進版控）
+*.xcodeproj/
+build/
+DerivedData/
+Payload/
+*.ipa
+.DS_Store
+xcuserdata/
